@@ -16,6 +16,7 @@ import tempfile
 import re
 import shlex
 from bisect import bisect_left
+from collections.abc import Callable
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -26,17 +27,26 @@ from rich.console import Console
 from pygments.lexers import get_lexer_for_filename
 from pygments.util import ClassNotFound
 from rich.style import Style
+from rich.style import Style as RichStyle
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
-from textual.containers import Horizontal, ScrollableContainer
+from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.message import Message
+from textual.screen import ModalScreen
+from textual.strip import Strip
+from textual.style import Style as TextualStyle
+from textual.widget import Widget
+from rich.segment import Segment
 from textual.widgets import Button, Input, Label, Static, TextArea
 
 
 _WRAP_CONSOLE = Console()
+
+# Files longer than this skip syntax highlighting (it is slow) until you ask for it
+HIGHLIGHT_MAX_LINES = 5000
 
 
 def get_branch() -> str:
@@ -117,19 +127,81 @@ def blame_revs(diff_args: list[str]) -> tuple[str, str | None]:
 PREF_KEYS = ("full", "line_nums", "split", "highlight", "blame", "sidebar")
 
 
+# Sent to Claude ahead of the review.
+REVIEW_PROMPT = """\
+Below is a code review of the current git repository, produced by git-review. Implement it.
+
+It is a list of annotated code snippets. File paths are relative to the repository root. Each entry has one of two formats.
+
+Line-level entry: the instruction applies to one specific line:
+
+--- path/to/file.ext (line ~N)
+    a line or two of preceding context
+    THIS is the target line, the one the instruction is about
+---
+
+The instruction for this location.
+
+The last context line before the `---` is the actual target (approximately line N): it's the line the comment was left on. The line(s) above it are just preceding context to help you find it, not additional targets. Don't apply the instruction to the first line of the block.
+
+File-level entry: the instruction applies to the whole file, not a specific line:
+
+--- path/to/file.ext (full file)
+---
+
+The instruction for this file.
+
+For each entry:
+1. Use the filename (and, for line-level entries, the target line plus its context) to locate the exact code. Search if needed, the line number is approximate
+2. Understand what the instruction is asking for
+3. Implement the change
+
+Work through the entries in order. If two entries touch the same file, batch them into one edit. After all changes are made, give a short summary of what was changed and why.
+
+The review:"""
+
+# Added to the prompt when the review is sent early because it reached the size limit
+LIMIT_NOTE = """
+
+IMPORTANT: this review was sent before the reviewer finished because it reached git-review's \
+review window size limit. Start your reply by telling the reviewer that the review window \
+size limit was reached, so they know it was sent early and they can carry on reviewing the \
+rest afterwards."""
+
+# The review is sent to Claude as soon as it passes this size, because it travels on
+# claude's command line (Linux caps one argument at 128 KiB)
+REVIEW_LIMIT_BYTES = 75_000
+
+
+def repo_root() -> Path:
+    """The repo root (or the current directory outside a repo)."""
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        root = ""
+    return Path(root or os.getcwd())
+
+
 def config_path() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else Path.home() / ".config"
     return root / "git-review" / "git-review.json"
 
 
-def load_prefs() -> dict[str, bool]:
+def load_config() -> dict:
+    """The whole config file as a dict ({} if it's missing or unreadable)."""
     try:
         data = json.loads(config_path().read_text())
     except (OSError, ValueError):
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_prefs() -> dict[str, bool]:
+    data = load_config()
     return {k: data[k] for k in PREF_KEYS if isinstance(data.get(k), bool)}
 
 
@@ -141,7 +213,7 @@ def save_prefs(**changes: bool) -> None:
     per toggle). Written atomically; failures are ignored.
     """
     path = config_path()
-    data = load_prefs()
+    data = load_config()    # the whole file, so settings that aren't toggles survive
     data.update(changes)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +224,37 @@ def save_prefs(**changes: bool) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def claude_env(root: Path) -> dict[str, str]:
+    """Environment variables to set when running claude for the project at `root`.
+
+    The "claude_env" setting in the config file maps a directory to variables, e.g.
+    {"claude_env": {"~/work/client": {"CLAUDE_CONFIG_DIR": "~/.claude-client"}}}.
+    Every directory containing the project applies, the deepest last so it wins.
+    A value starting with ~ is expanded to your home directory.
+    """
+    mapping = load_config().get("claude_env")
+    if not isinstance(mapping, dict):
+        return {}
+    here = os.path.realpath(root)
+    matches: list[tuple[int, dict]] = []
+    for path, variables in mapping.items():
+        if not (isinstance(path, str) and isinstance(variables, dict)):
+            continue
+        base = os.path.realpath(os.path.expanduser(path))
+        if here == base or here.startswith(base.rstrip(os.sep) + os.sep):
+            matches.append((len(base), variables))
+    env: dict[str, str] = {}
+    for _, variables in sorted(matches, key=lambda m: m[0]):
+        for name, value in variables.items():
+            if isinstance(name, str) and isinstance(value, str):
+                env[name] = os.path.expanduser(value) if value.startswith("~") else value
+    return env
+
+
+def claude_command() -> str:
+    return os.environ.get("CLAUDE", "claude")
 
 
 def get_blame(path: str, rev: str | None = None) -> dict[int, tuple[str, str]]:
@@ -200,6 +303,13 @@ def parse_diff(diff_output: str) -> list[tuple[str, str]]:
         filename = match.group(1) if match else "unknown"
         files.append((filename, section))
     return files
+
+
+# Rows of context kept above a change when Ctrl+Up/Down jumps to it (full view)
+JUMP_CONTEXT = 5
+
+# Line number colours, matching the green + / red - markers
+NUM_STYLES = {"added": Style(color="green"), "removed": Style(color="red")}
 
 
 @dataclass
@@ -291,7 +401,7 @@ def highlight_lines(filename: str, lines: list[DiffLine]) -> dict[int, Text]:
         lexer = get_lexer_for_filename(filename, stripnl=False, ensurenl=False)
     except ClassNotFound:
         return {}
-    syntax = Syntax("", lexer, theme="ansi_dark")
+    syntax = Syntax("", lexer, theme="monokai")
     out: dict[int, Text] = {}
 
     def run(indices: list[int], into: dict[int, Text]) -> None:
@@ -309,6 +419,8 @@ def highlight_lines(filename: str, lines: list[DiffLine]) -> dict[int, Text]:
                 if isinstance(sp.style, Style) else sp
                 for sp in text.spans
             ]
+            # The Text's own base style carries the theme background too
+            text.style = ""
             into[i] = text
 
     old: list[int] = []
@@ -344,16 +456,16 @@ def highlight_lines(filename: str, lines: list[DiffLine]) -> dict[int, Text]:
 
 
 class CommentArea(TextArea):
-    """TextArea for comment input. Enter/ctrl+s/escape submit; shift+enter inserts newline."""
+    """TextArea for comment input. Enter/ctrl+s submit; escape discards; ctrl+c prompts
+    Claude; shift+enter inserts newline."""
 
     BINDINGS = [
         # ctrl+j is the byte shift+enter sends in most terminals (\n, ASCII 10)
         Binding("ctrl+j", "insert_newline", priority=True, show=False),
         Binding("enter", "submit_comment", priority=True, show=False),
         Binding("ctrl+s", "submit_comment", priority=True, show=False),
-        Binding("escape", "submit_comment", priority=True, show=False),
-        Binding("ctrl+c", "discard_comment", priority=True, show=False),
-        Binding("ctrl+p", "prompt_claude", priority=True, show=False),
+        Binding("escape", "discard_comment", priority=True, show=False),
+        Binding("ctrl+c", "prompt_claude", priority=True, show=False),
     ]
 
     class Submit(Message):
@@ -379,13 +491,13 @@ class CommentArea(TextArea):
 
 
 class SummaryArea(TextArea):
-    """Full-height editable TextArea for revising the review summary."""
+    """Full-height editable TextArea for revising the review summary. Ctrl+S saves; escape
+    discards."""
 
     BINDINGS = [
         Binding("ctrl+j", "insert_newline", priority=True, show=False),
         Binding("ctrl+s", "submit_summary", priority=True, show=False),
-        Binding("escape", "submit_summary", priority=True, show=False),
-        Binding("ctrl+c", "discard_summary", priority=True, show=False),
+        Binding("escape", "discard_summary", priority=True, show=False),
     ]
 
     class Submit(Message):
@@ -402,6 +514,63 @@ class SummaryArea(TextArea):
 
     def action_discard_summary(self) -> None:
         self.post_message(self.Discard())
+
+
+class RowsView(Widget):
+    """Draws a list of rows, each already wrapped to the view's width.
+
+    Textual's own text widgets lay out and style every row up front, which takes
+    seconds for a big file. The rows are already one screen row each, so this turns only
+    the ones being drawn into strips. Mouse selection works as in any text widget: each
+    row is a line of text, and the segments carry the offsets Textual uses to map the
+    mouse to a character.
+    """
+
+    DEFAULT_CSS = """
+    RowsView {
+        width: 1fr;
+        height: 1;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._rows: list[Text] = []
+        self._plain: str | None = None
+
+    def set_rows(self, rows: list[Text]) -> None:
+        self._rows = rows
+        self._plain = None
+        self.styles.height = max(len(rows), 1)
+        self.refresh(layout=True)
+
+    def render_line(self, y: int) -> Strip:
+        width = self.size.width
+        base = self.visual_style.rich_style
+        if not 0 <= y < len(self._rows):
+            return Strip.blank(width, base)
+        text = self._rows[y]
+        selection = self.text_selection
+        if selection is not None and (span := selection.get_span(y)) is not None:
+            start, end = span
+            text = text.copy()
+            text.stylize(
+                TextualStyle.from_styles(self.screen.get_component_styles("screen--selection")).rich_style,
+                start, len(text.plain) if end == -1 else end,
+            )
+        segments: list[Segment] = []
+        x = 0
+        for seg in text.render(_WRAP_CONSOLE):
+            # The offset is how Textual maps the mouse to a character in the selected text
+            style = (seg.style or RichStyle.null()) + RichStyle.from_meta({"offset": (x, y)})
+            segments.append(Segment(seg.text, style))
+            x += len(seg.text)
+        return Strip(segments).adjust_cell_length(width, base).apply_style(base)
+
+    def get_selection(self, selection) -> tuple[str, str] | None:
+        if self._plain is None:
+            self._plain = "\n".join(row.plain.rstrip() for row in self._rows)
+        return selection.extract(self._plain), "\n"
 
 
 class DiffView(ScrollableContainer):
@@ -427,12 +596,13 @@ class DiffView(ScrollableContainer):
         super().scroll_page_down(animate=False)
 
     class Clicked(Message):
-        """A click (not a drag) at a content row/column of the diff."""
+        """A click or double click (not a drag) at a content row/column of the diff."""
 
-        def __init__(self, row: int, col: int) -> None:
+        def __init__(self, row: int, col: int, double: bool) -> None:
             super().__init__()
             self.row = row
             self.col = col
+            self.double = double
 
     _down_at: tuple[int, int] | None = None
 
@@ -440,25 +610,36 @@ class DiffView(ScrollableContainer):
         self._down_at = (event.screen_x, event.screen_y)
 
     def on_click(self, event: events.Click) -> None:
-        # Mouse-down and up in different places is a text selection, not a click;
-        # double/triple clicks select a word/line
-        if getattr(event, "chain", 1) != 1 or self._down_at != (event.screen_x, event.screen_y):
+        # Mouse-down and up in different places is a text selection, not a click.
+        chain = getattr(event, "chain", 1)
+        if chain > 2 or self._down_at != (event.screen_x, event.screen_y):
             return
         region = self.content_region
         self.post_message(self.Clicked(
             row=event.screen_y - region.y + int(self.scroll_y),
             col=event.screen_x - region.x,
+            double=chain == 2,
         ))
 
     def compose(self) -> ComposeResult:
+        # Free text (the summary page) goes in the Static; the diff goes in RowsView
         yield Static("", id="diff-content", expand=True)
+        yield RowsView(id="diff-rows")
+
+    def _show(self, rows: bool) -> None:
+        self.query_one("#diff-content", Static).display = not rows
+        self.query_one("#diff-rows", RowsView).display = rows
 
     def show_content(self, text: Text) -> None:
+        self._show(rows=False)
         self.query_one("#diff-content", Static).update(text)
         self.scroll_home(animate=False)
 
-    def update_content(self, text: Text) -> None:
-        self.query_one("#diff-content", Static).update(text)
+    def show_rows(self, rows: list[Text], scroll_home: bool = False) -> None:
+        self._show(rows=True)
+        self.query_one("#diff-rows", RowsView).set_rows(rows)
+        if scroll_home:
+            self.scroll_home(animate=False)
 
     def ensure_line_visible(self, line_index: int, end: int | None = None) -> None:
         """Scroll so rows [line_index, end) are visible (end defaults to one row)."""
@@ -507,9 +688,72 @@ class Sidebar(ScrollableContainer):
             self.scroll_to(y=row - height + 1, animate=False)
 
 
+class ClaudeChoice(ModalScreen[str | None]):
+    """Asks what C should do: send the review, or chat about the current file or line."""
+
+    DEFAULT_CSS = """
+    ClaudeChoice {
+        align: center middle;
+    }
+    ClaudeChoice > Vertical {
+        width: 44;
+        height: auto;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+    ClaudeChoice Label {
+        margin-bottom: 1;
+    }
+    ClaudeChoice Button {
+        width: 100%;
+        margin-bottom: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("up", "step(-1)", "Previous"),
+        Binding("down", "step(1)", "Next"),
+        Binding("1", "choose('review')", "Send review"),
+        Binding("2", "choose('file')", "Chat about file"),
+        Binding("3", "choose('line')", "Chat about line"),
+    ]
+
+    def __init__(self, has_line: bool = False) -> None:
+        super().__init__()
+        self._has_line = has_line     # a line is selected, so it can be chatted about
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Claude  (↑↓ Enter or 1-3 to choose · Esc cancels)")
+            yield Button("1  Send review to Claude", id="review")
+            yield Button("2  Chat to Claude about this file", id="file")
+            if self._has_line:
+                yield Button("3  Chat to Claude about this line", id="line")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id)
+
+    def action_step(self, delta: int) -> None:
+        """Move the highlight to the next / previous option, wrapping round."""
+        if delta > 0:
+            self.focus_next()
+        else:
+            self.focus_previous()
+
+    def action_choose(self, choice: str) -> None:
+        if choice != "line" or self._has_line:
+            self.dismiss(choice)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class DiffPager(App):
     MOUSE_SUPPORT = False
-    # Textual's command palette claims ctrl+p, which the comment box uses to prompt Claude
+    # The command palette isn't used
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Horizontal#title {
@@ -607,6 +851,9 @@ class DiffPager(App):
         Binding("right", "right", "Next File"),
         Binding("n", "toggle_sidebar", "Nav", show=False),
         Binding("N", "toggle_sidebar", "Nav", show=False),
+        Binding("v", "vim", "Vim", show=False),
+        Binding("V", "vim", "Vim", show=False),
+        Binding("alt+v", "vscode", "VS Code", show=False),
         Binding("b", "toggle_blame", "Blame", show=False),
         Binding("B", "toggle_blame", "Blame", show=False),
         Binding("f", "full_file", "Full File"),
@@ -617,16 +864,19 @@ class DiffPager(App):
         Binding("S", "toggle_split", "Split", show=False),
         Binding("r", "reload", "Reload", show=False),
         Binding("R", "reload", "Reload", show=False),
-        Binding("up", "review_up", "Up", priority=True, show=False),
-        Binding("down", "review_down", "Down", priority=True, show=False),
+        Binding("up", "scroll_line_up", "Up", priority=True, show=False),
+        Binding("down", "scroll_line_down", "Down", priority=True, show=False),
         Binding("ctrl+up", "viewport_up", "Scroll Up", priority=True, show=False),
         Binding("ctrl+down", "viewport_down", "Scroll Down", priority=True, show=False),
+        # Not priority: in a text box shift+up/down extends the selection instead
+        Binding("shift+up", "review_up", "Review Up", show=False),
+        Binding("shift+down", "review_down", "Review Down", show=False),
         Binding("pageup", "review_pgup", "PgUp", priority=True, show=False),
         Binding("pagedown", "review_pgdn", "PgDn", priority=True, show=False),
         Binding("tab", "enter_comment", "Comment", priority=True, show=False),
         Binding("enter", "enter_comment", "Comment", show=False),
-        Binding("c", "copy_review", "Copy", show=False),
-        Binding("C", "copy_review", "Copy", show=False),
+        Binding("c", "claude", "Claude", show=False),
+        Binding("C", "claude", "Claude", show=False),
         Binding("colon", "jump", "Jump to file", show=False),
         Binding("q", "quit", "Quit"),
     ]
@@ -655,6 +905,10 @@ class DiffPager(App):
         self._split_view = False
         self._highlight = False
         self._hl_cache: tuple[list[DiffLine], dict[int, Text]] | None = None
+        self._hl_active = False                 # highlighting for the file being rendered
+        self._hl_forced: set[str] = set()       # big files the user turned highlighting on for
+        self._hl_size_cache: dict[tuple[int, str], int] = {}
+        self._full_diff_cache: dict[tuple[int, str], list[DiffLine]] = {}
         # Split view only: per parsed line, its (first_row, end_row) in the rendered
         # output, and per rendered row, the parsed line index it belongs to.
         self._line_rows: list[tuple[int, int]] = []
@@ -665,7 +919,7 @@ class DiffPager(App):
         self._comments: list[Comment] = []
         self._parsed_lines: list[DiffLine] = []
         self._header_len = 4
-        self._run_claude = False
+        self._root = repo_root()
         self._blame = False
         self._blame_cache: dict[tuple[str | None, str], dict[int, tuple[str, str]]] = {}
         self._blame_revs: tuple[str, str | None] | None = None
@@ -676,7 +930,7 @@ class DiffPager(App):
         self._full_pref = prefs.get("full", False)
         self._show_line_nums = prefs.get("line_nums", False)
         self._split_view = prefs.get("split", False)
-        self._highlight = prefs.get("highlight", False) and self._full_pref
+        self._highlight = prefs.get("highlight", False)
         self._blame = prefs.get("blame", False)
         self._sidebar_visible = prefs.get("sidebar", False)
 
@@ -692,12 +946,10 @@ class DiffPager(App):
         yield CommentArea("", id="comment-input")
         yield Input(placeholder="", id="jump")
         with Horizontal(id="summary-actions"):
-            yield Button("[bold yellow]W[/bold yellow]rite + quit", id="btn-write", classes="summary-btn")
-            yield Button("[bold yellow]C[/bold yellow]opy to clipboard", id="btn-copy", classes="summary-btn")
-            yield Button("[bold yellow]F[/bold yellow]orward to claude", id="btn-claude", classes="summary-btn")
+            yield Button("[bold yellow]C[/bold yellow]laude", id="btn-claude", classes="summary-btn")
         with Horizontal(id="footer"):
             yield Label("", id="footer-status")
-            yield Label("[bold yellow]R[/bold yellow]eload  [bold yellow]L[/bold yellow]ines  [bold yellow]N[/bold yellow]av  [bold yellow]B[/bold yellow]lame  [bold yellow]S[/bold yellow]plit  [bold yellow]H[/bold yellow]ighlight  [bold yellow]F[/bold yellow]ull  [bold yellow]W[/bold yellow]rite  [bold yellow]C[/bold yellow]opy  [bold yellow]Q[/bold yellow]uit", id="footer-keys")
+            yield Label(self._footer_keys_markup(), id="footer-keys")
 
     def on_mount(self) -> None:
         self.query_one(DiffView).focus()
@@ -754,17 +1006,58 @@ class DiffPager(App):
     def _nav_positions(self) -> list[int]:
         """Review-cursor stops in order: -1 is the filename in the title bar (a
         whole-file comment), then every visible diff line."""
-        return [-1] + [i for i in range(len(self._parsed_lines)) if not self._is_hidden(i)]
+        skip = self._split_paired_removed() if self._split_view else set()
+        return [-1] + [i for i in range(len(self._parsed_lines))
+                       if not self._is_hidden(i) and i not in skip]
+
+    def _split_paired_removed(self) -> set[int]:
+        """Removed lines that sit opposite an added line in split view. The cursor
+        skips them: you review the new version, with the old one shown for reference."""
+        parsed = self._parsed_lines
+        skip: set[int] = set()
+        i = 0
+        while i < len(parsed):
+            if parsed[i].kind != "removed":
+                i += 1
+                continue
+            removed: list[int] = []
+            while i < len(parsed) and parsed[i].kind == "removed":
+                removed.append(i)
+                i += 1
+            n_added = 0
+            while i + n_added < len(parsed) and parsed[i + n_added].kind == "added":
+                n_added += 1
+            skip.update(removed[:n_added])
+        return skip
 
     def _move_review(self, delta: int) -> None:
         stops = self._nav_positions()
         k = min(bisect_left(stops, self._review_line), len(stops) - 1)
         self._review_line = stops[max(0, min(len(stops) - 1, k + delta))]
 
+    def _file_action(self, index: int) -> str:
+        """What the diff does to the file: add, delete, rename or change."""
+        content = self.files[index][1]
+        for raw in content.splitlines():
+            plain = ANSI_ESCAPE.sub("", raw)
+            if plain.startswith("@@"):
+                break
+            if plain.startswith("new file mode"):
+                return "add"
+            if plain.startswith("deleted file mode"):
+                return "delete"
+            if plain.startswith("rename from "):
+                return "rename"
+        return "change"
+
     def _update_title_file(self) -> None:
         if self._on_summary_page():
             return
         t = Text()
+        action = self._file_action(self._index)
+        bg = {"add": "bright_green", "delete": "bright_red"}.get(action, "bright_yellow")
+        t.append(f"[{action:>6}]", style=Style(color="black", bgcolor=bg, bold=True))
+        t.append(" ")
         if self._get_comment_for_line(-1):
             t.append("● ", style=Style(color="yellow", bold=True))
         selected = self._review_mode and self._review_line == -1
@@ -855,7 +1148,8 @@ class DiffPager(App):
         if self._review_mode:
             diff_view.ensure_line_visible(*self._rows_for_line(self._review_line))
 
-    def _render_lines(self) -> Text:
+    def _render_lines(self) -> list[Text]:
+        self._hl_active = self._highlight and not self._hl_suppressed()
         if self._split_view:
             return self._render_split()
         return self._render_unified()
@@ -879,7 +1173,7 @@ class DiffPager(App):
             out.append(row)
         return out
 
-    def _render_split(self) -> Text:
+    def _render_split(self) -> list[Text]:
         """A on the left (context + removed), B on the right (context + added).
 
         Long lines wrap inside their column; the shorter side of each row-group is
@@ -904,10 +1198,11 @@ class DiffPager(App):
         full_body_w = max(total - gutter_w, 1)
         parsed = self._parsed_lines
 
-        def gutter(num: int | None, dotted: bool) -> Text:
+        def gutter(num: int | None, dotted: bool, kind: str = "") -> Text:
             g = Text()
             if num_w:
-                g.append(f"{num:>4} " if num is not None else " " * num_w, style=dim)
+                g.append(f"{num:>4} " if num is not None else " " * num_w,
+                         style=NUM_STYLES.get(kind, dim))
             if dot_w:
                 g.append("● " if dotted else "  ", style=dot_style if dotted else Style())
             return g
@@ -921,14 +1216,14 @@ class DiffPager(App):
             rows = []
             for n, piece in enumerate(body):
                 row = gutter(getattr(dl, num_attr) if n == 0 else None,
-                             n == 0 and idx in comment_indices)
+                             n == 0 and idx in comment_indices, dl.kind)
                 row.append_text(piece)
                 if idx == self._review_line and self._review_mode:
                     row.stylize(Style(reverse=True))
                 rows.append(row)
             return rows
 
-        result = Text()
+        rows_out: list[Text] = []
         self._line_rows = [(0, 0)] * len(parsed)
         self._row_lines = []
         self._row_cells = []
@@ -941,6 +1236,7 @@ class DiffPager(App):
             nonlocal row_no
             n = max(len(left), len(right))
             for r in range(n):
+                out = Text()
                 if blame is not None:
                     # One gutter per row: the new side's label, else the removed line's
                     label = blank_blame
@@ -948,12 +1244,12 @@ class DiffPager(App):
                         if r == 0 and idx in blame and blame[idx].plain.strip():
                             label = blame[idx]
                             break
-                    result.append_text(label)
-                result.append_text(left[r] if r < len(left) else Text(" " * left_w))
-                result.append_text(divider)
-                result.append_text(right[r] if r < len(right) else Text(" " * right_w))
-                result.append("\n")
-                self._row_lines.append(idxs[0])
+                    out.append_text(label)
+                out.append_text(left[r] if r < len(left) else Text(" " * left_w))
+                out.append_text(divider)
+                out.append_text(right[r] if r < len(right) else Text(" " * right_w))
+                rows_out.append(out)
+                self._row_lines.append(idxs[-1])   # the new side when paired
                 self._row_cells.append(cells)
             for i in idxs:
                 self._line_rows[i] = (row_no, row_no + n)
@@ -994,24 +1290,100 @@ class DiffPager(App):
                         row.stylize(Style(reverse=True))
                     rows.append(row)
                 for row in rows:
-                    result.append_text(blank_blame)
-                    result.append_text(row)
-                    result.append("\n")
+                    out = Text()
+                    out.append_text(blank_blame)
+                    out.append_text(row)
+                    rows_out.append(out)
                     self._row_lines.append(i)
                     self._row_cells.append((i, i))
                 self._line_rows[i] = (row_no, row_no + len(rows))
                 row_no += len(rows)
                 i += 1
-        return result
+        return rows_out
+
+    def _full_diff_lines(self) -> list[DiffLine]:
+        """The current file's full-context diff, parsed (cached); [] if unavailable."""
+        key = (self._index, self.files[self._index][1])
+        if key not in self._full_diff_cache:
+            self._full_diff_cache[key] = parse_lines(self._fetch_full_diff(self._index))
+        return self._full_diff_cache[key]
+
+    def _file_length(self) -> int:
+        """Number of lines in the current file (the longer of its old and new sides)."""
+        key = (self._index, self.files[self._index][1])
+        if key not in self._hl_size_cache:
+            lines = self._parsed_lines if self._full_view else (self._full_diff_lines() or self._parsed_lines)
+            self._hl_size_cache[key] = max(
+                (n for dl in lines for n in (dl.src_num, dl.dst_num) if n), default=0
+            )
+        return self._hl_size_cache[key]
+
+    def _hl_suppressed(self) -> bool:
+        """True when highlighting is on globally but skipped for this file for being big."""
+        if not self._highlight or self._on_summary_page():
+            return False
+        if self.files[self._index][0] in self._hl_forced:
+            return False
+        return self._file_length() > HIGHLIGHT_MAX_LINES
+
+    def _footer_keys_markup(self) -> str:
+        """Footer shortcuts: yellow when off, green when on, red for highlighting skipped
+        on a big file. Actions (Reload, Write, ...) have no state so stay yellow."""
+        full = self._full_pref or self._full_view
+        if not self._highlight:
+            highlight = False
+        else:
+            highlight = "red" if self._hl_suppressed() else True
+        items = [
+            ("R", "eload", None), ("L", "ines", self._show_line_nums), ("N", "av", self._sidebar_visible),
+            ("B", "lame", self._blame), ("S", "plit", self._split_view), ("H", "ighlight", highlight),
+            ("F", "ull", full), ("V", "im", None), ("C", "laude", None), ("Q", "uit", None),
+        ]
+        def colour(state) -> str:
+            return state if isinstance(state, str) else ("ansi_bright_green" if state else "cyan")
+        return "  ".join(f"[bold {colour(on)}]{first}[/bold {colour(on)}]{rest}" for first, rest, on in items)
+
+    def _update_footer_keys(self) -> None:
+        self.query_one("#footer-keys", Label).update(self._footer_keys_markup())
+
+    def _build_highlight(self) -> dict[int, Text]:
+        """Highlighted bodies keyed by index into the current parsed lines.
+
+        A hunk can start inside a string or docstring, so lexing the hunks alone
+        gives false colours. When we're not already showing the whole file we lex
+        the full-context diff instead and look each line up by its line number.
+        """
+        filename = self.files[self._index][0]
+        parsed = self._parsed_lines
+        full = [] if self._full_view else self._full_diff_lines()
+        if not full:
+            return highlight_lines(filename, parsed)
+        by_old: dict[int | None, Text] = {}
+        by_new: dict[int | None, Text] = {}
+        for j, text in highlight_lines(filename, full).items():
+            if full[j].kind == "removed":
+                by_old[full[j].src_num] = text
+            else:
+                by_new[full[j].dst_num] = text
+        out: dict[int, Text] = {}
+        for i, dl in enumerate(parsed):
+            if dl.kind == "removed":
+                text = by_old.get(dl.src_num)
+            elif dl.kind in ("context", "added"):
+                text = by_new.get(dl.dst_num)
+            else:
+                continue
+            if text is not None:
+                out[i] = text
+        return out
 
     def _line_text(self, i: int) -> Text:
         """The styled text for a parsed line: git's colours, or syntax-highlighted."""
         dl = self._parsed_lines[i]
-        if self._highlight and self._full_view and dl.kind in ("context", "added", "removed"):
+        if self._hl_active and dl.kind in ("context", "added", "removed"):
             cache = self._hl_cache
             if cache is None or cache[0] is not self._parsed_lines:
-                cache = (self._parsed_lines,
-                         highlight_lines(self.files[self._index][0], self._parsed_lines))
+                cache = (self._parsed_lines, self._build_highlight())
                 self._hl_cache = cache
             body = cache[1].get(i)
             if body is not None:
@@ -1031,10 +1403,10 @@ class DiffPager(App):
             return self._row_lines[max(0, min(row, len(self._row_lines) - 1))]
         return row
 
-    def _render_unified(self) -> Text:
+    def _render_unified(self) -> list[Text]:
         """One column, with long lines wrapped here (not by Textual) so we know which
         screen row belongs to which line."""
-        result = Text()
+        rows_out: list[Text] = []
         comment_indices = self._comment_indices_for_file()
         # Show comment column whenever this file has any comments
         show_comment_col = bool(comment_indices)
@@ -1055,7 +1427,8 @@ class DiffPager(App):
                 # Source and diff line number columns (blank on wrapped continuation rows)
                 src = str(dl.src_num) if dl.src_num is not None else ""
                 dst = str(dl.dst_num) if dl.dst_num is not None else ""
-                p.append(f"{src:>4} {dst:>4} " if first else " " * 10, style=dim)
+                num_style = NUM_STYLES.get(dl.kind, dim)
+                p.append(f"{src:>4} {dst:>4} " if first else " " * 10, style=num_style)
             if show_comment_col:
                 p.append("● " if dotted and first else "  ",
                          style=dot_style if dotted and first else Style())
@@ -1077,12 +1450,11 @@ class DiffPager(App):
                 # Reverse-video selection highlight across the whole line
                 if selected:
                     row.stylize(Style(reverse=True))
-                result.append_text(row)
-                result.append("\n")
+                rows_out.append(row)
             self._line_rows[i] = (start, start + len(pieces))
             self._row_lines.extend([i] * len(pieces))
 
-        return result
+        return rows_out
 
     def _check_render_width(self) -> None:
         """A scrollbar appearing after we laid out narrows the view; redo once at the true width."""
@@ -1093,14 +1465,13 @@ class DiffPager(App):
 
     def _refresh_view(self, scroll_home: bool = False, _retry: bool = False) -> None:
         diff_view = self.query_one(DiffView)
-        text = self._render_lines()
-        if scroll_home:
-            diff_view.show_content(text)
-        else:
-            diff_view.update_content(text)
+        rows = self._render_lines()
+        diff_view.show_rows(rows, scroll_home=scroll_home)
+        if not scroll_home:
             if self._review_mode:
                 diff_view.ensure_line_visible(*self._rows_for_line(self._review_line))
         self._update_title_file()
+        self._update_footer_keys()
         if not _retry:
             self.call_after_refresh(self._check_render_width)
 
@@ -1116,16 +1487,19 @@ class DiffPager(App):
 
         # The shortcut hints (Reload, Split, ...) don't work while typing in a text box
         self.query_one("#footer-keys", Label).display = not (self._comment_mode or self._revise_mode)
+        self._update_footer_keys()
 
         status = self.query_one("#footer-status", Label)
         if self._revise_mode:
-            status.update("Editing summary... (Ctrl+S / Esc save · Ctrl+C discard)")
+            status.update("Editing summary... (Ctrl+S save · Esc discard)")
         elif self._comment_mode:
-            status.update("Commenting... (Enter save · Shift+Enter newline · Ctrl+P prompt Claude · Ctrl+C discard)")
+            status.update("Commenting... (Enter save · Shift+Enter newline · Ctrl+C prompt Claude · Esc discard)")
         elif self._sidebar_mode:
             status.update("Navigating files... (↑↓ change file · Enter/Tab/→ back to diff)")
         elif self._review_mode:
             status.update("Reviewing... (Enter comment · ←→ files · Esc exit)")
+        elif self._hl_suppressed():
+            status.update(f"Large file ({self._file_length()} lines): highlighting off for this file (H to turn on)")
         else:
             status.update("")
         self._update_sidebar()
@@ -1133,10 +1507,7 @@ class DiffPager(App):
     # ── Sidebar ────────────────────────────────────────────────────────────
 
     def _sidebar_entries(self) -> list[str]:
-        entries = [name for name, _ in self.files]
-        if self._comments or self._on_summary_page():
-            entries.append("Review Summary")
-        return entries
+        return [name for name, _ in self.files] + ["Review Summary"]
 
     def _update_sidebar(self) -> None:
         sidebar = self.query_one(Sidebar)
@@ -1216,7 +1587,7 @@ class DiffPager(App):
             return
         elif self._index < len(self.files) - 1:
             self._goto(self._index + 1)
-        elif self._comments:
+        else:
             self._goto(len(self.files))     # past the last file: the summary
 
     def _sidebar_move(self, delta: int) -> None:
@@ -1236,6 +1607,8 @@ class DiffPager(App):
         if self._summary_text_override is not None:
             return self._summary_text_override
         parts = ["Review Summary\n==============\n"]
+        if not self._comments:
+            parts.append("\nNo comments\n")
         for c in self._comments:
             if c.file_level:
                 parts.append(f"\n--- {c.filename} (full file)\n---\n\n")
@@ -1358,6 +1731,8 @@ class DiffPager(App):
         self._update_title_style()
         self.query_one(DiffView).focus()
         self._refresh_view()
+        if save:
+            self.call_after_refresh(self._check_review_size)
 
     def _enter_revise_mode(self) -> None:
         self._revise_mode = True
@@ -1377,6 +1752,8 @@ class DiffPager(App):
         self._revise_mode = False
         self.query_one(DiffView).display = True
         self._show_summary_page()
+        if save:
+            self.call_after_refresh(self._check_review_size)
 
     def on_comment_area_submit(self, event: CommentArea.Submit) -> None:
         if self._comment_mode:
@@ -1391,26 +1768,25 @@ class DiffPager(App):
             return
         question = self.query_one("#comment-input", CommentArea).text.strip()
         if not question:
-            self.query_one("#footer-status", Label).update("Type a prompt first, then Ctrl+P")
+            self.query_one("#footer-status", Label).update("Type a prompt first, then Ctrl+C")
             return
         prompt = self._build_ask_prompt(question)
         self._exit_comment_mode(save=False)   # a prompt isn't saved as a comment
         self._run_claude_session(prompt)
 
-    def _build_ask_prompt(self, question: str) -> str:
+    def _build_ask_prompt(self, question: str, whole_file: bool = False) -> str:
         """A prompt for Claude: the request, plus the file and line it's about."""
         filename = self.files[self._index][0]
         cmd = shlex.join(["git", "diff", *self.diff_args])
         parts = [
             "I'm reviewing a diff in git-review and have a request about a specific spot in it.",
-            "Do not use the git-review skill: that loads a saved review from disk, and this "
-            "request is not one. Everything you need is in this message.",
+            "Everything you need is in this message.",
             "",
             f"Diff being reviewed: `{cmd}` (\"old\" is the side it compares from, \"new\" the side "
             "it compares to; untracked files are included as entirely new).",
             f"File: {filename}" + (" (untracked, so entirely new)" if filename in self._untracked_files else ""),
         ]
-        idx = self._review_line
+        idx = -1 if whole_file else self._review_line
         if idx < 0 or idx >= len(self._parsed_lines):
             parts.append("Scope: the whole file.")
         else:
@@ -1434,21 +1810,87 @@ class DiffPager(App):
         parts += ["", "My request:", question]
         return "\n".join(parts)
 
-    def _run_claude_session(self, prompt: str) -> None:
-        """Hand the terminal to an interactive claude session, then reload the diff."""
-        claude = os.environ.get("CLAUDE", "claude")
+    def _run_external(self, cmd: list[str], name: str, hint: str = "",
+                      env: dict[str, str] | None = None,
+                      done: Callable[[], None] | None = None) -> bool:
+        """Hand the terminal to an interactive program, then reload the diff.
+
+        `done` runs once the program has run, before the reload. Returns whether it ran."""
         status = self.query_one("#footer-status", Label)
         try:
             with self.suspend():
-                subprocess.run([claude, prompt])
+                subprocess.run(cmd, env={**os.environ, **(env or {})})
         except SuspendNotSupported:
-            status.update("This terminal can't suspend git-review to run Claude")
-            return
+            status.update(f"This terminal can't suspend git-review to run {name}")
+            return False
         except FileNotFoundError:
-            status.update(f"Couldn't run '{claude}' (set $CLAUDE to its path)")
-            return
-        # Claude may have edited files, so pick up whatever changed
+            status.update(f"Couldn't run '{cmd[0]}'{hint}")
+            return False
+        except OSError as e:
+            status.update(f"Couldn't run {name}: {e}")
+            return False
+        if done:
+            done()
+        # It may have edited files, so pick up whatever changed
         self.action_reload()
+        return True
+
+    def _run_claude_session(self, prompt: str,
+                            done: Callable[[], None] | None = None) -> bool:
+        """Hand the terminal to an interactive claude session, then reload the diff."""
+        return self._run_external(
+            [claude_command(), "--continue", "--fork-session", prompt], "Claude", " (set $CLAUDE to its path)",
+            env=claude_env(self._root), done=done,
+        )
+
+    def _vim_line(self) -> int | None:
+        """The line to open at: the selected line in review mode, on the new side of the
+        diff (a removed line takes the next line that still exists)."""
+        idx = self._review_line
+        if not self._review_mode or not 0 <= idx < len(self._parsed_lines):
+            return None
+        for j in range(idx, len(self._parsed_lines)):
+            dl = self._parsed_lines[j]
+            if dl.kind == "hunk":
+                break
+            if dl.dst_num is not None:
+                return dl.dst_num
+        for j in range(idx, -1, -1):
+            if self._parsed_lines[j].dst_num is not None:
+                return self._parsed_lines[j].dst_num
+        return None
+
+    def action_vim(self) -> None:
+        """Open the current file in vim, at the selected line if there is one."""
+        if self._comment_mode or self._revise_mode or self._on_summary_page():
+            return
+        path = self._root / self._new_path(self._index)
+        if not path.is_file():
+            self.query_one("#footer-status", Label).update(f"{path.name} isn't on disk (deleted?)")
+            return
+        line = self._vim_line()
+        self._run_external(["vim", *([f"+{line}"] if line else []), "--", str(path)], "vim")
+
+    def action_vscode(self) -> None:
+        """Open the current file in VS Code (the window for this repo), at the selected line."""
+        if self._comment_mode or self._revise_mode or self._on_summary_page():
+            return
+        status = self.query_one("#footer-status", Label)
+        path = self._root / self._new_path(self._index)
+        if not path.is_file():
+            status.update(f"{path.name} isn't on disk (deleted?)")
+            return
+        line = self._vim_line()
+        try:
+            subprocess.Popen(
+                ["code", str(self._root), "--goto", f"{path}:{line}" if line else str(path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            status.update("Couldn't run 'code'")
+            return
+        status.update(f"Opened {path.name} in VS Code")
 
     def on_summary_area_submit(self, event: SummaryArea.Submit) -> None:
         if self._revise_mode:
@@ -1468,35 +1910,13 @@ class DiffPager(App):
             event.stop()
             return
 
+        # A dialog is open: its keys are its own
+        if len(self.screen_stack) > 1:
+            return
+
         # Space in review mode = enter comment
         if event.key == "space" and self._review_mode and not self._on_summary_page():
             self._enter_comment_mode()
-            event.stop()
-            return
-
-        # w on summary page = write and quit
-        if event.key == "w" and self._on_summary_page():
-            self.action_write_review()
-            event.stop()
-            return
-
-        # f on summary page = write, quit, then forward to claude
-        if event.key == "f" and self._on_summary_page():
-            self.action_forward_to_claude()
-            event.stop()
-            return
-
-        # w in normal/review mode = save current comments (no quit)
-        if event.key == "w" and not self._on_summary_page():
-            if self._comments or self._summary_text_override is not None:
-                dest = Path.home() / ".git-review"
-                text = self._build_summary_text()
-                current_file = self.files[self._index][0]
-                text = text.rstrip("\n") + f"\n\n# (reviewed to {current_file})\n"
-                dest.write_text(text)
-                self.query_one("#footer-status", Label).update("Saved to ~/.git-review")
-            else:
-                self.query_one("#footer-status", Label).update("No comments to write")
             event.stop()
             return
 
@@ -1530,23 +1950,20 @@ class DiffPager(App):
             pass
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "btn-write":
-            self.action_write_review()
-        elif event.button.id == "btn-copy":
-            self.action_copy_review()
-        elif event.button.id == "btn-claude":
-            self.action_forward_to_claude()
+        if event.button.id == "btn-claude":
+            self.action_claude()
 
     # ── Actions ────────────────────────────────────────────────────────────
 
-    def _load_full_view(self) -> None:
-        """Replace the current file's parsed lines with its full-context diff."""
-        filename, content = self.files[self._index]
+    def _fetch_full_diff(self, index: int) -> str:
+        """One file's diff with the whole file as context, or "" if there is none.
+
+        Untracked files are diffed against /dev/null, so their normal diff already
+        contains the whole file — there's no extra context to fetch.
+        """
+        filename, content = self.files[index]
         if filename in self._untracked_files:
-            # Untracked files are diffed against /dev/null, so the diff view already
-            # contains the whole file — there's no extra context to expand.
-            self._full_view = True
-            return
+            return ""
         base_args = []
         for arg in self.diff_args:
             if arg == "--":
@@ -1561,26 +1978,109 @@ class DiffPager(App):
         else:
             pathspecs = [filename]
         result = subprocess.run(
-            ["git", "diff", "--color=always", "-U99999", *base_args, "--", *pathspecs],
+            ["git", "diff", "--color=always", *base_args, "-U99999", "--", *pathspecs],
             capture_output=True, text=True,
         )
-        if not result.stdout:
+        return result.stdout
+
+    def _load_full_view(self) -> None:
+        """Replace the current file's parsed lines with its full-context diff."""
+        if self.files[self._index][0] in self._untracked_files:
+            self._full_view = True   # already the whole file
+            return
+        stdout = self._fetch_full_diff(self._index)
+        if not stdout:
             return  # nothing to expand; stay on the normal diff for this file
         self._full_view = True
-        self._parsed_lines = parse_lines(result.stdout)
+        self._parsed_lines = parse_lines(stdout)
         self._header_len = compute_header_len(self._parsed_lines)
+
+    @staticmethod
+    def _line_positions(lines: list[DiffLine]) -> list[int]:
+        """Where each line sits in the new file, so lines can be compared across views.
+        A removed line takes the position of the line before it."""
+        out, cur = [], 0
+        for dl in lines:
+            if dl.dst_num is not None:
+                cur = dl.dst_num
+            out.append(cur)
+        return out
+
+    def _nearest_stop(self, pos: int, src: int | None, dst: int | None) -> int:
+        """The visible line in the current view for a line seen elsewhere: the same line
+        if it's here, otherwise the closest visible one. -1 if there's nothing."""
+        stops = [i for i in self._nav_positions() if i >= 0]
+        if not stops:
+            return -1
+        if (src, dst) != (None, None):
+            exact = self._find_line_by_num(src, dst)
+            if exact in stops:
+                return exact
+        positions = self._line_positions(self._parsed_lines)
+        return min(stops, key=lambda i: (abs(positions[i] - pos), i))
+
+    def _center_on_line(self, idx: int) -> None:
+        """Scroll so line `idx` is in the middle of the screen, or as near as the ends of
+        the file allow. Waits for the layout, which a redraw undoes if done sooner."""
+        def go() -> None:
+            view = self.query_one(DiffView)
+            start, end = self._rows_for_line(idx)
+            top = start - max(0, (view.size.height - (end - start)) // 2)
+            view.scroll_to(y=max(0, min(top, int(view.max_scroll_y))), animate=False)
+        self.call_after_refresh(go)
+
+    def _view_anchor(self) -> tuple[bool, bool, int, int | None, int | None] | None:
+        """What to keep in view across a change of view: (in review mode, on the filename,
+        position, old number, new number) of the selected line, or of the line in the
+        middle of the screen when nothing is selected."""
+        if not self._parsed_lines:
+            return None
+        if self._review_mode and self._review_line < 0:
+            return (True, True, 0, None, None)
+        if self._review_mode:
+            idx = self._review_line
+        else:
+            view = self.query_one(DiffView)
+            idx = self._line_at_row(int(view.scroll_y) + view.size.height // 2)
+        if not 0 <= idx < len(self._parsed_lines):
+            return None
+        dl = self._parsed_lines[idx]
+        return (self._review_mode, False, self._line_positions(self._parsed_lines)[idx],
+                dl.src_num, dl.dst_num)
+
+    def _restore_view_anchor(self, anchor) -> None:
+        """Select (in review mode) the anchor's line in the new view, or the closest
+        visible one, and put it in the middle of the screen."""
+        if anchor is None or not self._parsed_lines:
+            return
+        was_review, was_title, pos, src, dst = anchor
+        if was_title:
+            self._review_line = -1
+            self._review_mode = True
+            self._update_title_style()
+            self._refresh_view(scroll_home=True)
+            return
+        idx = self._nearest_stop(pos, src, dst)
+        if idx < 0:
+            return
+        if was_review:
+            self._review_line = idx
+            self._review_mode = True
+            self._update_title_style()
+            self._refresh_view()
+        self._center_on_line(idx)
 
     def action_full_file(self) -> None:
         if self._on_summary_page():
             return
+        anchor = self._view_anchor()
         if self._full_pref or self._full_view:
-            # Highlighting only makes sense with full context, so it goes off too
             self._full_pref = False
-            self._highlight = False
-            save_prefs(full=False, highlight=False)
+            save_prefs(full=False)
             self._show_file(self._index)
-            return
-        self._enable_full_view()
+        else:
+            self._enable_full_view()
+        self._restore_view_anchor(anchor)
 
     def _enable_full_view(self) -> None:
         self._full_pref = True
@@ -1605,7 +2105,7 @@ class DiffPager(App):
         was_review = self._review_mode
         was_title = was_review and self._review_line == -1
         anchor_name = anchor_nums = None
-        scroll = offset = 0
+        anchor_pos = scroll = offset = 0
         if not on_summary:
             view = self.query_one(DiffView)
             anchor_name = self.files[self._index][0]
@@ -1614,6 +2114,7 @@ class DiffPager(App):
             if 0 <= anchor < len(self._parsed_lines):
                 dl = self._parsed_lines[anchor]
                 anchor_nums = (dl.src_num, dl.dst_num)
+                anchor_pos = self._line_positions(self._parsed_lines)[anchor]
                 offset = max(0, self._rows_for_line(anchor)[0] - scroll)
 
         # Comments follow their file by name. Their line numbers are re-resolved against
@@ -1643,15 +2144,22 @@ class DiffPager(App):
         pos = -1
         if anchor_nums and anchor_nums != (None, None):
             pos = self._find_line_by_num(*anchor_nums)
+        if was_review and not gone and not was_title and anchor_nums:
+            # The selected line, or the closest visible one if it's gone: centre it
+            pos = self._nearest_stop(anchor_pos, *anchor_nums)
         if was_review and not gone:
             self._review_line = -1 if was_title else (pos if pos >= 0 else self._line_at_row(scroll))
             self._review_mode = True
             self._update_title_style()
             self._refresh_view()
+        centre = was_review and not gone and not was_title and pos >= 0
 
         def restore() -> None:
             view = self.query_one(DiffView)
             if gone:
+                return
+            if centre:
+                self._center_on_line(pos)
                 return
             row = self._rows_for_line(pos)[0] - offset if pos >= 0 else scroll
             view.scroll_to(y=max(0, row), animate=False)
@@ -1668,14 +2176,15 @@ class DiffPager(App):
     def action_toggle_highlight(self) -> None:
         if self._on_summary_page() or self._comment_mode or self._revise_mode:
             return
-        self._highlight = not self._highlight
-        save_prefs(highlight=self._highlight)
-        if self._highlight and not self._full_pref:
-            # Hunks alone give false colours (multi-line constructs start off-screen),
-            # so highlighting needs full-file view
-            self._enable_full_view()
+        if self._highlight and self._hl_suppressed():
+            # Big file with highlighting skipped: turn it on for this file only
+            self._hl_forced.add(self.files[self._index][0])
         else:
-            self._refresh_view()
+            self._highlight = not self._highlight
+            self._hl_forced.clear()
+            save_prefs(highlight=self._highlight)
+        self._update_title_style()
+        self._refresh_view()
 
     def action_toggle_split(self) -> None:
         if self._on_summary_page() or self._comment_mode or self._revise_mode:
@@ -1691,7 +2200,7 @@ class DiffPager(App):
             diff_view.ensure_line_visible(*self._rows_for_line(self._review_line))
 
     def on_diff_view_clicked(self, event: DiffView.Clicked) -> None:
-        """Click a line to select it (entering review mode if needed)."""
+        """Click a line to select it in review mode; double click to comment on it too."""
         if self._sidebar_mode:
             self._set_sidebar_mode(False)
         if (self._comment_mode or self._revise_mode or self._on_summary_page()
@@ -1710,6 +2219,8 @@ class DiffPager(App):
         self._review_mode = True
         self._update_title_style()
         self._refresh_view()
+        if event.double:
+            self._enter_comment_mode()
 
     def on_resize(self, event: events.Resize) -> None:
         # Split columns are sized to the terminal width, so redraw on resize
@@ -1730,12 +2241,34 @@ class DiffPager(App):
         if self._review_mode:
             self._exit_review_mode()
             return
-        # Start at the first currently-visible line
+        self._start_review(self._first_visible_stop())
+
+    def _first_visible_stop(self) -> int:
+        """The review stop at the top of the screen (the first line of the diff when
+        scrolled to the top)."""
         stops = self._nav_positions()
-        first_visible = self._line_at_row(int(self.query_one(DiffView).scroll_y))
-        if first_visible not in stops:
-            first_visible = stops[1] if len(stops) > 1 else -1
-        self._review_line = first_visible
+        line = self._line_at_row(int(self.query_one(DiffView).scroll_y))
+        if line not in stops:
+            line = stops[1] if len(stops) > 1 else -1
+        return line
+
+    def _last_visible_stop(self) -> int:
+        """The review stop on the bottom row of the screen (the last line of the diff
+        when it all fits)."""
+        stops = self._nav_positions()
+        dv = self.query_one(DiffView)
+        row = int(dv.scroll_y) + max(dv.size.height, 1) - 1
+        line = self._line_at_row(row)
+        while line not in stops and row > 0:    # a hidden line: take the one above it
+            row -= 1
+            line = self._line_at_row(row)
+        if line not in stops:
+            line = stops[1] if len(stops) > 1 else -1
+        return line
+
+    def _start_review(self, line: int) -> None:
+        """Enter review mode with the cursor on `line` (-1 is the filename in the title bar)."""
+        self._review_line = line
         self._review_mode = True
         self._update_title_style()
         self._refresh_view()
@@ -1749,6 +2282,9 @@ class DiffPager(App):
         if self._review_mode and self._parsed_lines:
             self._move_review(-1)
             self._refresh_view()
+        elif not self._on_summary_page():
+            # Up from normal mode enters review mode on the line at the bottom of the screen
+            self._start_review(self._last_visible_stop())
         else:
             self.query_one(DiffView).scroll_up()
 
@@ -1761,6 +2297,9 @@ class DiffPager(App):
         if self._review_mode and self._parsed_lines:
             self._move_review(1)
             self._refresh_view()
+        elif not self._on_summary_page():
+            # Down from normal mode enters review mode on the line at the top of the screen
+            self._start_review(self._first_visible_stop())
         else:
             self.query_one(DiffView).scroll_down()
 
@@ -1784,29 +2323,112 @@ class DiffPager(App):
         else:
             self.query_one(DiffView).scroll_page_down()
 
+    def _scroll_viewport_to(self, new_scroll: int) -> None:
+        """Scroll the viewport; the review cursor stays put unless that scrolls it off."""
+        diff_view = self.query_one(DiffView)
+        new_scroll = max(0, min(new_scroll, int(diff_view.max_scroll_y)))
+        diff_view.scroll_to(y=new_scroll, animate=False)
+        if self._review_mode and self._parsed_lines:
+            max_visible = new_scroll + diff_view.size.height - 1
+            first_row = self._rows_for_line(self._review_line)[0]
+            if first_row > max_visible:
+                self._review_line = self._line_at_row(max_visible)
+            elif first_row < new_scroll:
+                self._review_line = self._line_at_row(new_scroll)
+            self._refresh_view()
+
+    def _change_scroll_targets(self) -> list[int]:
+        """Scroll positions that put each run of changed lines JUMP_CONTEXT rows down."""
+        targets = []
+        prev_changed = False
+        for i, dl in enumerate(self._parsed_lines):
+            changed = dl.kind in ("added", "removed")
+            if changed and not prev_changed and not self._is_hidden(i):
+                targets.append(max(0, self._rows_for_line(i)[0] - JUMP_CONTEXT))
+            prev_changed = changed
+        return targets
+
+    def _jump_to_change(self, direction: int) -> bool:
+        """Full view: scroll to JUMP_CONTEXT lines before the next/previous change."""
+        if not (self._full_view and self._parsed_lines):
+            return False
+        if self._review_mode:
+            self._jump_review_to_change(direction)
+            return True
+        diff_view = self.query_one(DiffView)
+        cur = int(diff_view.scroll_y)
+        max_scroll = int(diff_view.max_scroll_y)
+        targets = sorted({min(t, max_scroll) for t in self._change_scroll_targets()})
+        if direction > 0:
+            ahead = [t for t in targets if t > cur]
+            dest = ahead[0] if ahead else None
+        else:
+            behind = [t for t in targets if t < cur]
+            dest = behind[-1] if behind else (0 if cur > 0 else None)
+        if dest is not None:
+            self._scroll_viewport_to(dest)
+        return True
+
+    def _jump_review_to_change(self, direction: int) -> None:
+        """Review mode: select the first line of the next/previous change and scroll it
+        to the middle of the view (as far as the ends of the file allow)."""
+        stops = set(self._nav_positions())
+        starts = []
+        prev_changed = False
+        for i, dl in enumerate(self._parsed_lines):
+            changed = dl.kind in ("added", "removed")
+            if changed and not prev_changed:
+                j = i
+                while j < len(self._parsed_lines) and self._parsed_lines[j].kind in ("added", "removed") \
+                        and j not in stops:
+                    j += 1
+                if j in stops:
+                    starts.append(j)
+            prev_changed = changed
+        cur = self._rows_for_line(self._review_line)[0] if self._review_line >= 0 else -1
+        if direction > 0:
+            dest = next((j for j in starts if self._rows_for_line(j)[0] > cur), None)
+        else:
+            dest = next((j for j in reversed(starts) if self._rows_for_line(j)[0] < cur), None)
+        if dest is None:
+            return
+        self._review_line = dest
+        self._refresh_view()
+        self._center_on_line(dest)
+
     def action_viewport_up(self) -> None:
         if self._comment_mode:
             return
-        diff_view = self.query_one(DiffView)
-        new_scroll = max(0, int(diff_view.scroll_y) - 1)
-        diff_view.scroll_to(y=new_scroll, animate=False)
-        if self._review_mode and self._parsed_lines:
-            height = diff_view.size.height
-            max_visible = new_scroll + height - 1
-            if self._rows_for_line(self._review_line)[0] > max_visible:
-                self._review_line = self._line_at_row(max_visible)
-            self._refresh_view()
+        if not self._jump_to_change(-1):
+            self._scroll_viewport_to(int(self.query_one(DiffView).scroll_y) - 1)
 
     def action_viewport_down(self) -> None:
         if self._comment_mode:
             return
-        diff_view = self.query_one(DiffView)
-        new_scroll = int(diff_view.scroll_y) + 1
-        diff_view.scroll_to(y=new_scroll, animate=False)
-        if self._review_mode and self._parsed_lines:
-            if self._rows_for_line(self._review_line)[0] < new_scroll:
-                self._review_line = self._line_at_row(new_scroll)
+        if not self._jump_to_change(1):
+            self._scroll_viewport_to(int(self.query_one(DiffView).scroll_y) + 1)
+
+    def _scroll_line(self, delta: int) -> None:
+        """Up/Down: move the review cursor in review mode, move through the sidebar's
+        files when it has focus, otherwise scroll a line."""
+        if self._comment_mode:
+            return
+        if self._sidebar_mode:
+            self._sidebar_move(delta)
+        elif self._review_mode and self._parsed_lines and not self._on_summary_page():
+            self._move_review(delta)
             self._refresh_view()
+        elif self._on_summary_page():
+            diff_view = self.query_one(DiffView)
+            diff_view.scroll_up() if delta < 0 else diff_view.scroll_down()
+        else:
+            self._scroll_viewport_to(int(self.query_one(DiffView).scroll_y) + delta)
+
+    def action_scroll_line_up(self) -> None:
+        self._scroll_line(-1)
+
+    def action_scroll_line_down(self) -> None:
+        self._scroll_line(1)
 
     def action_enter_comment(self) -> None:
         if self._comment_mode or self._revise_mode:
@@ -1828,20 +2450,71 @@ class DiffPager(App):
         jump.value = ""
         jump.focus()
 
-    def action_write_review(self) -> None:
-        if not self._comments and self._summary_text_override is None:
-            return
-        dest = Path.home() / ".git-review"
-        dest.write_text(self._build_summary_text())
-        self.exit()
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # While a dialog is open its keys are its own: the diff's bindings (arrows, Tab,
+        # Enter...) mustn't act on the view behind it
+        if len(self.screen_stack) > 1 and action != "quit":
+            return False
+        return True
 
-    def action_forward_to_claude(self) -> None:
-        if not self._comments and self._summary_text_override is None:
+    def action_claude(self) -> None:
+        """On the summary page, send the review. Elsewhere, ask: send the review, or chat
+        about this file, or (with a line selected in review mode) about that line."""
+        if self._comment_mode or self._revise_mode:
             return
-        dest = Path.home() / ".git-review"
-        dest.write_text(self._build_summary_text())
-        self._run_claude = True
-        self.exit()
+        if self._on_summary_page():
+            self._send_review_to_claude()
+            return
+
+        def chosen(choice: str | None) -> None:
+            if choice == "review":
+                self._send_review_to_claude()
+            elif choice == "file":
+                self._run_claude_session(self._build_ask_prompt(
+                    "I'd like to chat about this file. Wait for my questions.",
+                    whole_file=True,
+                ))
+            elif choice == "line":
+                self._run_claude_session(self._build_ask_prompt(
+                    "I'd like to chat about this line. Wait for my questions.",
+                ))
+
+        has_line = self._review_mode and 0 <= self._review_line < len(self._parsed_lines)
+        self.push_screen(ClaudeChoice(has_line), chosen)
+
+    def _review_size(self) -> int:
+        """Bytes in the review as it would be sent to Claude."""
+        return len(self._build_summary_text().encode())
+
+    def _check_review_size(self) -> None:
+        """Called after each change to the review: once it passes the limit, send it."""
+        if self._has_review() and self._review_size() > REVIEW_LIMIT_BYTES:
+            self._send_review_to_claude(limit_reached=True)
+
+    def _has_review(self) -> bool:
+        return bool(self._comments) or self._summary_text_override is not None
+
+    def _send_review_to_claude(self, limit_reached: bool = False) -> None:
+        """Run claude with the review in its prompt, then come back to git-review. The
+        review is cleared once sent. From the summary page the review then starts again
+        from the first file; otherwise you carry on where you were."""
+        status = self.query_one("#footer-status", Label)
+        if not self._has_review():
+            status.update("No comments to send to Claude")
+            return
+        from_summary = self._on_summary_page()
+        prompt = (REVIEW_PROMPT + (LIMIT_NOTE if limit_reached else "")
+                  + "\n\n" + self._build_summary_text())
+
+        def sent() -> None:
+            self._comments.clear()
+            self._summary_text_override = None
+
+        if self._run_claude_session(prompt, done=sent):
+            if from_summary:
+                self._goto(0)
+            status.update("Review size limit reached: sent to Claude early" if limit_reached
+                          else "Review sent to Claude")
 
     def _copy_text(self, text: str) -> None:
         # pyperclip covers the local clipboard; OSC 52 covers remote/ssh terminals
@@ -1859,25 +2532,6 @@ class DiffPager(App):
         selected = self.screen.get_selected_text()
         if selected:
             self._copy_text(selected)
-
-    def action_copy_review(self) -> None:
-        if self._comment_mode or self._revise_mode:
-            return
-        if self._comments or self._summary_text_override is not None:
-            self._copy_text(self._build_summary_text())
-            return
-        # No review yet: copy the current line in review mode, else any selection
-        if self._review_mode and self._parsed_lines and not self._on_summary_page():
-            if self._review_line < 0:
-                self._copy_text(self.files[self._index][0])
-            else:
-                self._copy_text(self._parsed_lines[self._review_line].plain)
-            return
-        selected = self.screen.get_selected_text()
-        if selected:
-            self._copy_text(selected)
-        else:
-            self.query_one("#footer-status", Label).update("Nothing to copy")
 
     def action_quit(self) -> None:
         self.exit()
@@ -1908,9 +2562,6 @@ def main() -> None:
 
     app = DiffPager(files, branch, diff_args, untracked_files=set(untracked_paths))
     app.run()
-    if app._run_claude:
-        claude = os.environ.get("CLAUDE", "claude")
-        os.execvp(claude, [claude, "/git-review"])
 
 
 if __name__ == "__main__":
